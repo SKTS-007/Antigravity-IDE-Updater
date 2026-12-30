@@ -1,6 +1,6 @@
 # Antigravity 2.0 & IDE Updater (Fedora KDE + Windows)
 
-Lightweight native Rust CLI and `egui` desktop GUI to install, update, launch, and manage **Antigravity 2.0** (`antigravity-app`) and **Antigravity IDE** (`antigravity-ide`) on **Fedora KDE** (Workstation, Silverblue, Kinoite) and **Windows 10/11** (`x86_64` & `aarch64`).
+Lightweight native Rust CLI and `egui` desktop GUI to install, update, launch, and manage **Antigravity 2.0** (`antigravity-app`) and **Antigravity IDE** (`antigravity-ide`) on **Fedora KDE** (Workstation, Silverblue, Kinoite) and **Windows 10/11** (`x86_64` & `aarch64`).Built for myself...;)
 
 ## Highlights
 
