@@ -1,0 +1,12 @@
+# Rust build artifacts
+target/
+
+# Downloaded source tarballs / installers
+Antigravity.tar.gz
+Antigravity IDE.tar.gz
+*.tar.gz
+*.exe
+.vscode/
+.antigravitycli/
+__pycache__/
+*.pyc
