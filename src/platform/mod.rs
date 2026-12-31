@@ -153,6 +153,20 @@ pub fn get_installed_version(key: VariantKey, paths: &Paths) -> Option<(String, 
     None
 }
 
+pub fn find_external_installs(key: VariantKey, paths: &Paths) -> Vec<(String, std::path::PathBuf)> {
+    let managed_root = paths.variant_root(key);
+    let mut out = Vec::new();
+    for dir in extra_discovered_dirs(key, paths) {
+        if dir.starts_with(&managed_root) {
+            continue;
+        }
+        if let Some(ver) = read_version_from_bundle(key, &dir) {
+            out.push((ver, dir));
+        }
+    }
+    out
+}
+
 pub fn has_any_installed_variant(paths: &Paths, exclude: &[crate::models::VariantKey]) -> bool {
     for key in crate::models::VariantKey::ALL {
         if exclude.contains(&key) {

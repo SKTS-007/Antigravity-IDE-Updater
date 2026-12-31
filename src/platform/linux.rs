@@ -140,25 +140,18 @@ pub fn open_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
+pub fn find_running_pids_in_roots(roots_input: &[PathBuf], paths: &Paths) -> Vec<u32> {
     if !paths.proc_root.is_dir() {
         return Vec::new();
     }
 
     let mut roots: Vec<String> = Vec::new();
-    let mut candidates = vec![paths.variant_root(key)];
-    candidates.extend(paths.legacy_user_dirs(key));
-    candidates.extend(extra_discovered_dirs(key, paths));
-    if let Some((_, detected_dir)) = get_installed_version(key, paths) {
-        candidates.push(detected_dir);
-    }
-
-    for cand in candidates {
+    for cand in roots_input {
         let raw = cand.to_string_lossy().to_string();
         if !roots.contains(&raw) {
             roots.push(raw);
         }
-        if let Ok(resolved) = fs::canonicalize(&cand) {
+        if let Ok(resolved) = fs::canonicalize(cand) {
             let res_str = resolved.to_string_lossy().to_string();
             if !roots.contains(&res_str) {
                 roots.push(res_str);
@@ -200,6 +193,69 @@ pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
 
     matched.sort_unstable();
     matched
+}
+
+pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
+    let mut candidates = vec![paths.variant_root(key)];
+    candidates.extend(paths.legacy_user_dirs(key));
+    candidates.extend(extra_discovered_dirs(key, paths));
+    if let Some((_, detected_dir)) = get_installed_version(key, paths) {
+        candidates.push(detected_dir);
+    }
+    find_running_pids_in_roots(&candidates, paths)
+}
+
+pub fn remove_stale_external_desktops(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(paths.applications_dir()) else {
+        return removed;
+    };
+    let ext_canon = fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop")
+            || path == paths.desktop_path(key)
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains(LEGACY_MARKER) {
+            continue;
+        }
+        let matches_ext = text.lines().any(|line| {
+            line.strip_prefix("Exec=")
+                .and_then(|e| extract_bundle_dir_from_exec(e, key))
+                .is_some_and(|dir| dir == ext_dir || dir == ext_canon)
+        });
+        if matches_ext && fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Result<Vec<String>> {
+    let pids = find_running_pids_in_roots(&[ext_dir.to_path_buf()], paths);
+    if !pids.is_empty() {
+        let pid_list: Vec<String> = pids.iter().map(ToString::to_string).collect();
+        return Err(UpdaterError::new(format!(
+            "Close the running external {} first (PIDs: {}) before removing {}",
+            key.spec().pretty_name,
+            pid_list.join(", "),
+            ext_dir.display()
+        )));
+    }
+    let mut logs = Vec::new();
+    for desktop in remove_stale_external_desktops(key, ext_dir, paths) {
+        logs.push(format!("Removed stale desktop launcher {}.", desktop.display()));
+    }
+    if remove_any_path(ext_dir)? {
+        logs.push(format!("Removed old external install {}.", ext_dir.display()));
+    }
+    refresh_desktop_caches(paths);
+    Ok(logs)
 }
 
 fn atomic_symlink(target: &Path, link_path: &Path) -> Result<()> {
@@ -569,15 +625,21 @@ pub fn install_bundle_from_file(
 
     atomic_write_bytes(&paths.icon_path(key), &icon_bytes, 0o644)?;
     let repositioned = preserve_legacy_desktop(key, paths)?;
+    let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
     let content = render_desktop_entry(
         &spec,
         &paths.bin_link(key),
-        &paths.cli_bin_path(),
+        &cli_exec,
         config.wayland_gpu_flags,
     );
     atomic_write_bytes(&paths.desktop_path(key), content.as_bytes(), 0o644)?;
     for stale in find_legacy_user_desktops_to_remove(key, paths) {
         let _ = fs::remove_file(stale);
+    }
+    for ext_dir in extra_discovered_dirs(key, paths) {
+        if !ext_dir.starts_with(paths.variant_root(key)) {
+            let _ = remove_stale_external_desktops(key, &ext_dir, paths);
+        }
     }
     let _ = install_self_desktop_entry(paths);
     refresh_desktop_caches(paths);

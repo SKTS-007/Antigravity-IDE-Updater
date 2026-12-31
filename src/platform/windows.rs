@@ -221,14 +221,11 @@ pub fn extra_discovered_dirs(key: VariantKey, paths: &Paths) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
-    let mut roots_lower = vec![paths
-        .variant_root(key)
-        .to_string_lossy()
-        .to_ascii_lowercase()];
-    if let Some((_, detected_dir)) = get_installed_version(key, paths) {
-        roots_lower.push(detected_dir.to_string_lossy().to_ascii_lowercase());
-    }
+pub fn find_running_pids_in_roots(roots_input: &[PathBuf], _paths: &Paths) -> Vec<u32> {
+    let roots_lower: Vec<String> = roots_input
+        .iter()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .collect();
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
         return Vec::new();
@@ -262,6 +259,32 @@ pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
     unsafe { windows_sys::Win32::Foundation::CloseHandle(snap) };
     pids.sort_unstable();
     pids
+}
+
+pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
+    let mut roots = vec![paths.variant_root(key)];
+    if let Some((_, detected_dir)) = get_installed_version(key, paths) {
+        roots.push(detected_dir);
+    }
+    find_running_pids_in_roots(&roots, paths)
+}
+
+pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Result<Vec<String>> {
+    let pids = find_running_pids_in_roots(&[ext_dir.to_path_buf()], paths);
+    if !pids.is_empty() {
+        let pid_list: Vec<String> = pids.iter().map(ToString::to_string).collect();
+        return Err(UpdaterError::new(format!(
+            "Close the running external {} first (PIDs: {}) before removing {}",
+            key.spec().pretty_name,
+            pid_list.join(", "),
+            ext_dir.display()
+        )));
+    }
+    let mut logs = Vec::new();
+    if remove_any_path(ext_dir)? {
+        logs.push(format!("Removed old external install {}.", ext_dir.display()));
+    }
+    Ok(logs)
 }
 
 fn update_junction(link_path: &Path, target: &Path) -> Result<()> {

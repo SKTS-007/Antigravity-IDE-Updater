@@ -13,7 +13,8 @@ use crate::models::{
 };
 use crate::paths::Paths;
 use crate::platform::{
-    self, FileLock, EMBEDDED_APP_ICON, atomic_write_bytes, check_disk_space, find_running_pids,
+    self, FileLock, EMBEDDED_APP_ICON, atomic_write_bytes, check_disk_space,
+    find_external_installs, find_running_pids, find_running_pids_in_roots,
     get_installed_version, has_any_installed_variant, install_bundle_from_file, is_online,
     self_replace_binary, uninstall_variant_platform,
 };
@@ -137,6 +138,24 @@ pub fn collect_variant_statuses(
         .map(|key| {
             let installed = get_installed_version(key, paths);
             let running_pids = find_running_pids(key, paths);
+            let managed_root = paths.variant_root(key);
+            let externals = find_external_installs(key, paths);
+            let external_shadow = if installed
+                .as_ref()
+                .is_some_and(|(_, dir)| dir.starts_with(&managed_root))
+            {
+                externals.into_iter().next()
+            } else {
+                None
+            };
+            let running_from_external = if let Some((_, ext_dir)) = &external_shadow {
+                !find_running_pids_in_roots(&[ext_dir.clone()], paths).is_empty()
+            } else {
+                installed
+                    .as_ref()
+                    .is_some_and(|(_, dir)| !dir.starts_with(&managed_root) && !running_pids.is_empty())
+            };
+
             let icon_png = fs::read(paths.icon_path(key))
                 .ok()
                 .or_else(|| {
@@ -161,6 +180,8 @@ pub fn collect_variant_statuses(
                 install_path: installed.map(|(_, p)| p),
                 latest_version,
                 running_pids,
+                running_from_external,
+                external_shadow,
                 icon_png,
                 check_error,
             }

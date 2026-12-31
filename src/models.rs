@@ -179,6 +179,8 @@ pub struct VariantStatus {
     pub install_path: Option<PathBuf>,
     pub latest_version: Option<String>,
     pub running_pids: Vec<u32>,
+    pub running_from_external: bool,
+    pub external_shadow: Option<(String, PathBuf)>,
     pub icon_png: Option<Vec<u8>>,
     pub check_error: Option<String>,
 }

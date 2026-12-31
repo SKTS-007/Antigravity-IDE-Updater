@@ -16,7 +16,7 @@ use crate::paths::Paths;
 use crate::platform::{
     EMBEDDED_APP_ICON, FileLock, LegacyReport, detect_legacy_issues, free_disk_space_bytes,
     install_self_desktop_entry, install_timer, launch_variant, open_folder, platform_label,
-    timer_status, uninstall_timer,
+    remove_external_install, timer_status, uninstall_timer,
 };
 use crate::starfield::Starfield;
 
@@ -471,6 +471,61 @@ impl UpdaterApp {
         });
     }
 
+    fn start_remove_external(
+        &mut self,
+        ctx: &egui::Context,
+        key: VariantKey,
+        ext_dir: std::path::PathBuf,
+    ) {
+        if self.rx.is_some() {
+            return;
+        }
+        self.busy_label = Some(format!(
+            "Removing old external {} copy...",
+            key.spec().pretty_name
+        ));
+        self.task_started = Some(Instant::now());
+        self.banner = None;
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let res: Result<()> = (|| {
+                let _lock = FileLock::acquire(&paths.lock_path())?;
+                let logs = remove_external_install(key, &ext_dir, &paths)?;
+                for line in logs {
+                    let _ = tx.send(WorkerMsg::Log(line));
+                }
+                Ok(())
+            })();
+
+            let statuses = collect_variant_statuses(&paths, true, None);
+            let legacy = detect_legacy_issues(&VariantKey::ALL, &paths);
+            let timer = timer_status(&paths);
+            let free = free_disk_space_bytes(&paths.app_data_root());
+            let _ = tx.send(WorkerMsg::Statuses(statuses, legacy, timer, free));
+
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(WorkerMsg::Finished {
+                        ok: true,
+                        summary: "Removed old external copy and stale shortcut.".to_string(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Log(format!("Cleanup error: {err}")));
+                    let _ = tx.send(WorkerMsg::Finished {
+                        ok: false,
+                        summary: err.to_string(),
+                    });
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn start_self_update(&mut self, ctx: &egui::Context) {
         if self.rx.is_some() {
             return;
@@ -886,6 +941,16 @@ impl UpdaterApp {
                     ui.label("Processes:");
                     if st.running_pids.is_empty() {
                         ui.label("Idle");
+                    } else if st.running_from_external && !is_external {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} active (OLD copy, PID {}) — restart to use {}",
+                                st.running_pids.len(),
+                                st.running_pids[0],
+                                st.installed_version.as_deref().unwrap_or("new")
+                            ))
+                            .color(Color32::from_rgb(255, 185, 80)),
+                        );
                     } else {
                         ui.label(
                             egui::RichText::new(format!(
@@ -898,6 +963,26 @@ impl UpdaterApp {
                     }
                     ui.end_row();
                 });
+
+            if let Some((ext_ver, ext_dir)) = &st.external_shadow {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Old copy {ext_ver} at {}",
+                            ext_dir.display()
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(255, 195, 85)),
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Remove Old Copy").small())
+                        .clicked()
+                    {
+                        self.start_remove_external(ctx, st.key, ext_dir.clone());
+                    }
+                });
+            }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
