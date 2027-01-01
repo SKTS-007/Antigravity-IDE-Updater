@@ -315,6 +315,39 @@ pub fn terminate_pids_and_wait(roots: &[PathBuf], paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+fn retarget_external_shortcuts(key: VariantKey, ext_dir: &Path, paths: &Paths) {
+    let Some(new_exe) = find_installed_exe(&paths.current_link(key), key.spec().binary_name) else {
+        return;
+    };
+    let desktop_dir = paths.home.join("Desktop");
+    let roots = [paths.start_menu_dir.as_path(), desktop_dir.as_path()];
+    let ext_prefix = ext_dir.to_string_lossy().replace('\'', "''");
+    let new_target = new_exe.to_string_lossy().replace('\'', "''");
+    let search_roots = roots
+        .iter()
+        .filter(|d| d.is_dir())
+        .map(|d| format!("'{}'", d.to_string_lossy().replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    if search_roots.is_empty() {
+        return;
+    }
+    let ps = format!(
+        "$w=New-Object -COM WScript.Shell; \
+         foreach($r in @({search_roots})){{ \
+           Get-ChildItem -Path $r -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {{ \
+             $s=$w.CreateShortcut($_.FullName); \
+             if($s.TargetPath -like '{ext_prefix}*'){{ $s.TargetPath='{new_target}'; $s.Save() }} \
+           }} \
+         }}"
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Result<Vec<String>> {
     let pids = find_running_pids_in_roots(&[ext_dir.to_path_buf()], paths);
     if !pids.is_empty() {
@@ -326,6 +359,7 @@ pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -
             ext_dir.display()
         )));
     }
+    retarget_external_shortcuts(key, ext_dir, paths);
     let mut logs = Vec::new();
     if remove_any_path(ext_dir)? {
         logs.push(format!("Removed old external install {}.", ext_dir.display()));
@@ -544,6 +578,7 @@ pub fn install_bundle_from_file(
         if ext_dir.starts_with(paths.variant_root(key)) {
             continue;
         }
+        retarget_external_shortcuts(key, &ext_dir, paths);
         if is_user_owned_dir(&ext_dir, paths) {
             if find_running_pids_in_roots(&[ext_dir.clone()], paths).is_empty() {
                 match remove_external_install(key, &ext_dir, paths) {

@@ -247,17 +247,85 @@ pub fn terminate_pids_and_wait(roots: &[PathBuf], paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_stale_external_desktops(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Vec<PathBuf> {
-    let mut removed = Vec::new();
-    let Ok(entries) = fs::read_dir(paths.applications_dir()) else {
-        return removed;
+fn migrate_kde_shortcut_references(
+    old_desktop_names: &[String],
+    new_desktop_name: &str,
+    paths: &Paths,
+) -> Vec<String> {
+    if old_desktop_names.is_empty() {
+        return Vec::new();
+    }
+    let new_token = format!("applications:{new_desktop_name}");
+    let old_tokens: Vec<String> = old_desktop_names
+        .iter()
+        .map(|n| format!("applications:{n}"))
+        .collect();
+    let mut updated_files = Vec::new();
+
+    for cfg_name in [
+        "plasma-org.kde.plasma.desktop-appletsrc",
+        "kactivitymanagerd-statsrc",
+    ] {
+        let cfg_path = paths.xdg_config_home.join(cfg_name);
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let mut changed = false;
+        let mut out_lines = Vec::new();
+        for line in raw.lines() {
+            if let Some((prefix, rest)) = line
+                .strip_prefix("launchers=")
+                .map(|r| ("launchers=", r))
+                .or_else(|| line.strip_prefix("ordering=").map(|r| ("ordering=", r)))
+            {
+                let mut items: Vec<String> = Vec::new();
+                for part in rest.split(',') {
+                    let mapped = if old_tokens.iter().any(|t| t == part) {
+                        changed = true;
+                        new_token.clone()
+                    } else {
+                        part.to_string()
+                    };
+                    if !mapped.is_empty() && !items.contains(&mapped) {
+                        items.push(mapped);
+                    }
+                }
+                out_lines.push(format!("{prefix}{}", items.join(",")));
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        if changed {
+            let mut text = out_lines.join("\n");
+            if raw.ends_with('\n') {
+                text.push('\n');
+            }
+            if atomic_write_bytes(&cfg_path, text.as_bytes(), 0o600).is_ok() {
+                updated_files.push(cfg_name.to_string());
+            }
+        }
+    }
+    updated_files
+}
+
+fn update_desktop_shortcuts_for_external(
+    key: VariantKey,
+    ext_dir: &Path,
+    paths: &Paths,
+) -> Vec<PathBuf> {
+    let mut updated = Vec::new();
+    let desktop_dir = paths.home.join("Desktop");
+    let Ok(entries) = fs::read_dir(&desktop_dir) else {
+        return updated;
     };
     let ext_canon = fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
+    let spec = key.spec();
+    let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
+    let new_content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, true);
+
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("desktop")
-            || path == paths.desktop_path(key)
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -271,10 +339,48 @@ pub fn remove_stale_external_desktops(key: VariantKey, ext_dir: &Path, paths: &P
                 .and_then(|e| extract_bundle_dir_from_exec(e, key))
                 .is_some_and(|dir| dir == ext_dir || dir == ext_canon)
         });
-        if matches_ext && fs::remove_file(&path).is_ok() {
-            removed.push(path);
+        if matches_ext && atomic_write_bytes(&path, new_content.as_bytes(), 0o755).is_ok() {
+            updated.push(path);
         }
     }
+    updated
+}
+
+pub fn remove_stale_external_desktops(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let mut removed_names = Vec::new();
+    if let Ok(entries) = fs::read_dir(paths.applications_dir()) {
+        let ext_canon = fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop")
+                || path == paths.desktop_path(key)
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if text.contains(LEGACY_MARKER) {
+                continue;
+            }
+            let matches_ext = text.lines().any(|line| {
+                line.strip_prefix("Exec=")
+                    .and_then(|e| extract_bundle_dir_from_exec(e, key))
+                    .is_some_and(|dir| dir == ext_dir || dir == ext_canon)
+            });
+            if matches_ext && fs::remove_file(&path).is_ok() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    removed_names.push(name.to_string());
+                }
+                removed.push(path);
+            }
+        }
+    }
+
+    let new_desktop_name = format!("{}.desktop", key.spec().short_name);
+    let _ = migrate_kde_shortcut_references(&removed_names, &new_desktop_name, paths);
+    let _ = update_desktop_shortcuts_for_external(key, ext_dir, paths);
     removed
 }
 
@@ -291,7 +397,17 @@ pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -
     }
     let mut logs = Vec::new();
     for desktop in remove_stale_external_desktops(key, ext_dir, paths) {
-        logs.push(format!("Removed stale desktop launcher {}.", desktop.display()));
+        logs.push(format!(
+            "Replaced stale desktop launcher {} with {}.",
+            desktop.display(),
+            paths.desktop_path(key).display()
+        ));
+    }
+    if paths.bin_link(key).exists() && !paths.desktop_path(key).is_file() {
+        let spec = key.spec();
+        let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
+        let content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, true);
+        let _ = atomic_write_bytes(&paths.desktop_path(key), content.as_bytes(), 0o644);
     }
     if remove_any_path(ext_dir)? {
         logs.push(format!("Removed old external install {}.", ext_dir.display()));
@@ -1446,5 +1562,63 @@ mod tests {
         assert!(removed);
         assert!(!paths.variant_root(VariantKey::Ide).exists());
         assert!(!paths.desktop_path(VariantKey::Ide).exists());
+    }
+
+    #[test]
+    fn migrates_kde_favorites_and_desktop_shortcut_from_external_install() {
+        let dir = tempdir().unwrap();
+        let paths = make_test_paths(dir.path());
+        let ext_dir = dir.path().join("Applications").join("OldIDE");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_bin = ext_dir.join("antigravity-ide");
+        fs::write(&ext_bin, b"#!/bin/sh\n").unwrap();
+
+        fs::create_dir_all(paths.applications_dir()).unwrap();
+        let old_desktop = paths.applications_dir().join("antigravity.desktop");
+        fs::write(
+            &old_desktop,
+            format!("[Desktop Entry]\nExec='{}' --no-sandbox\n", ext_bin.display()),
+        )
+        .unwrap();
+
+        let desktop_dir = dir.path().join("Desktop");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let desktop_shortcut = desktop_dir.join("Antigravity.desktop");
+        fs::write(
+            &desktop_shortcut,
+            format!("[Desktop Entry]\nExec='{}' %F\n", ext_bin.display()),
+        )
+        .unwrap();
+
+        fs::create_dir_all(&paths.xdg_config_home).unwrap();
+        let stats_rc = paths.xdg_config_home.join("kactivitymanagerd-statsrc");
+        fs::write(
+            &stats_rc,
+            "ordering=applications:konsole.desktop,applications:antigravity.desktop\n",
+        )
+        .unwrap();
+        let applets_rc = paths
+            .xdg_config_home
+            .join("plasma-org.kde.plasma.desktop-appletsrc");
+        fs::write(
+            &applets_rc,
+            "launchers=applications:antigravity.desktop,applications:dolphin.desktop\n",
+        )
+        .unwrap();
+
+        let removed = remove_stale_external_desktops(VariantKey::Ide, &ext_dir, &paths);
+        assert_eq!(removed, vec![old_desktop.clone()]);
+        assert!(!old_desktop.exists());
+
+        let stats_after = fs::read_to_string(&stats_rc).unwrap();
+        assert!(stats_after.contains("applications:antigravity-ide.desktop"));
+        assert!(!stats_after.contains("applications:antigravity.desktop"));
+
+        let applets_after = fs::read_to_string(&applets_rc).unwrap();
+        assert!(applets_after.contains("applications:antigravity-ide.desktop"));
+        assert!(!applets_after.contains("applications:antigravity.desktop"));
+
+        let shortcut_after = fs::read_to_string(&desktop_shortcut).unwrap();
+        assert!(shortcut_after.contains(&paths.bin_link(VariantKey::Ide).display().to_string()));
     }
 }
