@@ -308,20 +308,52 @@ fn migrate_kde_shortcut_references(
     updated_files
 }
 
+fn user_desktop_dir(paths: &Paths) -> PathBuf {
+    if let Some(dir) = env::var_os("XDG_DESKTOP_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let user_dirs = paths.xdg_config_home.join("user-dirs.dirs");
+    if let Ok(raw) = fs::read_to_string(user_dirs) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("XDG_DESKTOP_DIR=") {
+                let unquoted = val.trim().trim_matches('"').trim_matches('\'');
+                if let Some(rel) = unquoted.strip_prefix("$HOME/") {
+                    return paths.home.join(rel);
+                }
+                if !unquoted.is_empty() {
+                    return PathBuf::from(unquoted);
+                }
+            }
+        }
+    }
+    paths.home.join("Desktop")
+}
+
+fn preferred_cli_exec(paths: &Paths) -> PathBuf {
+    let installed = paths.cli_bin_path();
+    if installed.is_file() {
+        installed
+    } else {
+        env::current_exe().unwrap_or(installed)
+    }
+}
+
 fn update_desktop_shortcuts_for_external(
     key: VariantKey,
     ext_dir: &Path,
     paths: &Paths,
 ) -> Vec<PathBuf> {
     let mut updated = Vec::new();
-    let desktop_dir = paths.home.join("Desktop");
+    let desktop_dir = user_desktop_dir(paths);
     let Ok(entries) = fs::read_dir(&desktop_dir) else {
         return updated;
     };
     let ext_canon = fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
     let spec = key.spec();
-    let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
-    let new_content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, true);
+    let cli_exec = preferred_cli_exec(paths);
+    let wayland_flags = crate::core::load_config(paths).wayland_gpu_flags;
+    let new_content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, wayland_flags);
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -405,8 +437,9 @@ pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -
     }
     if paths.bin_link(key).exists() && !paths.desktop_path(key).is_file() {
         let spec = key.spec();
-        let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
-        let content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, true);
+        let cli_exec = preferred_cli_exec(paths);
+        let wayland_flags = crate::core::load_config(paths).wayland_gpu_flags;
+        let content = render_desktop_entry(&spec, &paths.bin_link(key), &cli_exec, wayland_flags);
         let _ = atomic_write_bytes(&paths.desktop_path(key), content.as_bytes(), 0o644);
     }
     if remove_any_path(ext_dir)? {
@@ -602,7 +635,7 @@ Icon=antigravity-update\n",
 }
 
 pub fn install_self_desktop_entry(paths: &Paths) -> Result<()> {
-    let exec_path = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
+    let exec_path = preferred_cli_exec(paths);
     let icon_path = paths.updater_icon_path();
     let desktop_path = paths.updater_desktop_path();
     let desktop = format!(
@@ -785,7 +818,7 @@ pub fn install_bundle_from_file(
 
     atomic_write_bytes(&paths.icon_path(key), &icon_bytes, 0o644)?;
     let repositioned = preserve_legacy_desktop(key, paths)?;
-    let cli_exec = env::current_exe().unwrap_or_else(|_| paths.cli_bin_path());
+    let cli_exec = preferred_cli_exec(paths);
     let content = render_desktop_entry(
         &spec,
         &paths.bin_link(key),
