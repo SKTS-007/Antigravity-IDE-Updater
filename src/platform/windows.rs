@@ -269,6 +269,52 @@ pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
     find_running_pids_in_roots(&roots, paths)
 }
 
+pub fn is_user_owned_dir(dir: &Path, paths: &Paths) -> bool {
+    dir.starts_with(&paths.xdg_data_home)
+}
+
+pub fn terminate_pids_and_wait(roots: &[PathBuf], paths: &Paths) -> Result<()> {
+    let initial = find_running_pids_in_roots(roots, paths);
+    if initial.is_empty() {
+        return Ok(());
+    }
+    for &pid in &initial {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if find_running_pids_in_roots(roots, paths).is_empty() {
+            return Ok(());
+        }
+    }
+    let remaining = find_running_pids_in_roots(roots, paths);
+    for &pid in &remaining {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if find_running_pids_in_roots(roots, paths).is_empty() {
+            return Ok(());
+        }
+    }
+    let stuck = find_running_pids_in_roots(roots, paths);
+    if !stuck.is_empty() {
+        return Err(UpdaterError::new(format!(
+            "Failed to stop running processes (PIDs: {})",
+            stuck.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
+}
+
 pub fn remove_external_install(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Result<Vec<String>> {
     let pids = find_running_pids_in_roots(&[ext_dir.to_path_buf()], paths);
     if !pids.is_empty() {
@@ -409,6 +455,8 @@ pub struct InstallBundleOutcome {
     pub repositioned_legacy_desktop: bool,
     pub migrated_bin_links: Vec<PathBuf>,
     pub removed_legacy_dirs: Vec<PathBuf>,
+    pub removed_external_logs: Vec<String>,
+    pub deferred_external_cleanup: Option<PathBuf>,
     pub not_in_path: bool,
 }
 
@@ -490,6 +538,24 @@ pub fn install_bundle_from_file(
     let _ = install_self_shortcut(paths);
     prune_old_versions(&versions_dir, version);
 
+    let mut removed_external_logs = Vec::new();
+    let mut deferred_external_cleanup = None;
+    for ext_dir in extra_discovered_dirs(key, paths) {
+        if ext_dir.starts_with(paths.variant_root(key)) {
+            continue;
+        }
+        if is_user_owned_dir(&ext_dir, paths) {
+            if find_running_pids_in_roots(&[ext_dir.clone()], paths).is_empty() {
+                match remove_external_install(key, &ext_dir, paths) {
+                    Ok(mut logs) => removed_external_logs.append(&mut logs),
+                    Err(e) => removed_external_logs.push(format!("Note: {e}")),
+                }
+            } else {
+                deferred_external_cleanup = Some(ext_dir);
+            }
+        }
+    }
+
     let path_env = env::var("PATH").unwrap_or_default();
     let bin_lower = paths.bin_dir.to_string_lossy().to_ascii_lowercase();
     let not_in_path = !path_env
@@ -500,6 +566,8 @@ pub fn install_bundle_from_file(
         repositioned_legacy_desktop: false,
         migrated_bin_links: Vec::new(),
         removed_legacy_dirs: Vec::new(),
+        removed_external_logs,
+        deferred_external_cleanup,
         not_in_path,
     }))
 }

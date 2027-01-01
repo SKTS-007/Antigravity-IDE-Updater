@@ -329,12 +329,11 @@ fn run_cli(cli: Cli, paths: &Paths) -> Result<()> {
             };
             let opts = InstallOptions {
                 custom_url: url,
-                custom_sha256: None,
                 dry_run,
                 assume_yes: yes,
                 force,
                 defer_if_running,
-                arch_override: None,
+                ..Default::default()
             };
             let mut logs = Vec::new();
             install_or_update_variant(
@@ -404,13 +403,11 @@ fn run_cli(cli: Cli, paths: &Paths) -> Result<()> {
                 Some(FileLock::acquire(&paths.lock_path())?)
             };
             let opts = InstallOptions {
-                custom_url: None,
-                custom_sha256: None,
                 dry_run,
                 assume_yes: yes,
                 force,
                 defer_if_running,
-                arch_override: None,
+                ..Default::default()
             };
             for key in targets {
                 let mut logs = Vec::new();

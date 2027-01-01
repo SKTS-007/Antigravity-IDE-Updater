@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::core::{
     InstallOptions, check_self_update_available, collect_variant_statuses, format_bytes,
-    install_or_update_variant, load_config, save_config, self_update, uninstall_variants,
+    install_or_update_variant, load_config, restart_and_clean_external, save_config, self_update,
+    uninstall_variants,
 };
 use crate::error::Result;
 use crate::models::{ProgressEvent, ProgressStage, VERSION, VariantKey, VariantStatus};
@@ -406,8 +407,7 @@ impl UpdaterApp {
             dry_run: self.dry_run,
             assume_yes,
             force: self.force_reinstall || use_custom,
-            defer_if_running: false,
-            arch_override: None,
+            ..Default::default()
         };
         self.start_install_with_opts(ctx, key, opts);
     }
@@ -516,6 +516,64 @@ impl UpdaterApp {
                 }
                 Err(err) => {
                     let _ = tx.send(WorkerMsg::Log(format!("Cleanup error: {err}")));
+                    let _ = tx.send(WorkerMsg::Finished {
+                        ok: false,
+                        summary: err.to_string(),
+                    });
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_restart_and_clean_external(
+        &mut self,
+        ctx: &egui::Context,
+        key: VariantKey,
+        ext_dir: std::path::PathBuf,
+    ) {
+        if self.rx.is_some() {
+            return;
+        }
+        self.busy_label = Some(format!(
+            "Closing old {}, cleaning up, and launching new version...",
+            key.spec().pretty_name
+        ));
+        self.task_started = Some(Instant::now());
+        self.banner = None;
+        let paths = self.paths.clone();
+        let ctx_clone = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let res: Result<()> = (|| {
+                let _lock = FileLock::acquire(&paths.lock_path())?;
+                let logs = restart_and_clean_external(key, &ext_dir, &paths)?;
+                for line in logs {
+                    let _ = tx.send(WorkerMsg::Log(line));
+                }
+                Ok(())
+            })();
+
+            let statuses = collect_variant_statuses(&paths, true, None);
+            let legacy = detect_legacy_issues(&VariantKey::ALL, &paths);
+            let timer = timer_status(&paths);
+            let free = free_disk_space_bytes(&paths.app_data_root());
+            let _ = tx.send(WorkerMsg::Statuses(statuses, legacy, timer, free));
+
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(WorkerMsg::Finished {
+                        ok: true,
+                        summary: format!(
+                            "Old copy removed and updated {} launched.",
+                            key.spec().pretty_name
+                        ),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Log(format!("Restart/cleanup error: {err}")));
                     let _ = tx.send(WorkerMsg::Finished {
                         ok: false,
                         summary: err.to_string(),
@@ -975,7 +1033,17 @@ impl UpdaterApp {
                         .small()
                         .color(Color32::from_rgb(255, 195, 85)),
                     );
-                    if ui
+                    if st.running_from_external && !is_external {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("Restart & Remove Old Copy").small(),
+                            )
+                            .clicked()
+                        {
+                            self.start_restart_and_clean_external(ctx, st.key, ext_dir.clone());
+                        }
+                    } else if ui
                         .add_enabled(!busy, egui::Button::new("Remove Old Copy").small())
                         .clicked()
                     {
@@ -1236,7 +1304,8 @@ impl UpdaterApp {
 
         if let Some(mut confirm) = self.pending_running.take() {
             let mut keep = true;
-            let mut proceed = false;
+            let mut proceed_close = false;
+            let mut proceed_keep = false;
             let pids: Vec<String> = confirm.pids.iter().map(ToString::to_string).collect();
             egui::Window::new("Application Currently Running")
                 .collapsible(false)
@@ -1248,11 +1317,15 @@ impl UpdaterApp {
                         confirm.key.spec().pretty_name,
                         pids.join(", ")
                     ));
-                    ui.label("Proceed with updating while running?");
+                    ui.label("Close it automatically to update cleanly, remove any old copy, and relaunch:");
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Proceed Anyway").clicked() {
-                            proceed = true;
+                        if ui.button("Close App, Update & Clean Up").clicked() {
+                            proceed_close = true;
+                            keep = false;
+                        }
+                        if ui.button("Update Without Closing").clicked() {
+                            proceed_keep = true;
                             keep = false;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1260,8 +1333,15 @@ impl UpdaterApp {
                         }
                     });
                 });
-            if proceed {
+            if proceed_close {
                 confirm.opts.assume_yes = true;
+                confirm.opts.terminate_running = true;
+                confirm.opts.relaunch_after = true;
+                self.start_install_with_opts(ctx, confirm.key, confirm.opts);
+            } else if proceed_keep {
+                confirm.opts.assume_yes = true;
+                confirm.opts.terminate_running = false;
+                confirm.opts.relaunch_after = false;
                 self.start_install_with_opts(ctx, confirm.key, confirm.opts);
             } else if keep {
                 self.pending_running = Some(confirm);

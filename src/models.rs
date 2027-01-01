@@ -158,6 +158,8 @@ impl Default for AppConfig {
 pub struct NotifyState {
     #[serde(default)]
     pub last_notified: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pending_cleanup: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

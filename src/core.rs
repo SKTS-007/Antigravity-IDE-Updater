@@ -14,9 +14,10 @@ use crate::models::{
 use crate::paths::Paths;
 use crate::platform::{
     self, FileLock, EMBEDDED_APP_ICON, atomic_write_bytes, check_disk_space,
-    find_external_installs, find_running_pids, find_running_pids_in_roots,
+    extra_discovered_dirs, find_external_installs, find_running_pids, find_running_pids_in_roots,
     get_installed_version, has_any_installed_variant, install_bundle_from_file, is_online,
-    self_replace_binary, uninstall_variant_platform,
+    launch_variant, remove_external_install, self_replace_binary, terminate_pids_and_wait,
+    uninstall_variant_platform,
 };
 use crate::upstream::{TargetOs, is_valid_sha256, resolve_custom_url, resolve_upstream};
 
@@ -28,6 +29,8 @@ pub struct InstallOptions {
     pub assume_yes: bool,
     pub force: bool,
     pub defer_if_running: bool,
+    pub terminate_running: bool,
+    pub relaunch_after: bool,
     pub arch_override: Option<String>,
 }
 
@@ -40,6 +43,8 @@ impl Default for InstallOptions {
             assume_yes: false,
             force: false,
             defer_if_running: false,
+            terminate_running: false,
+            relaunch_after: false,
             arch_override: None,
         }
     }
@@ -127,11 +132,63 @@ pub fn check_variants(
     Ok(out)
 }
 
+pub fn process_pending_cleanups(paths: &Paths) -> Vec<String> {
+    let mut state = load_state(paths);
+    if state.pending_cleanup.is_empty() {
+        return Vec::new();
+    }
+    let mut logs = Vec::new();
+    let mut remaining = BTreeMap::new();
+
+    for (key_str, ext_dir) in state.pending_cleanup {
+        let Ok(key) = VariantKey::parse(&key_str) else {
+            continue;
+        };
+        if !ext_dir.exists() {
+            continue;
+        }
+        if find_running_pids_in_roots(std::slice::from_ref(&ext_dir), paths).is_empty() {
+            if let Ok(mut removed_logs) = remove_external_install(key, &ext_dir, paths) {
+                logs.append(&mut removed_logs);
+            } else {
+                remaining.insert(key_str, ext_dir);
+            }
+        } else {
+            remaining.insert(key_str, ext_dir);
+        }
+    }
+
+    state.pending_cleanup = remaining;
+    let _ = save_state(paths, &state);
+    logs
+}
+
+pub fn restart_and_clean_external(
+    key: VariantKey,
+    ext_dir: &Path,
+    paths: &Paths,
+) -> Result<Vec<String>> {
+    let mut logs = Vec::new();
+    terminate_pids_and_wait(&[ext_dir.to_path_buf()], paths)?;
+    logs.push(format!("Closed running external {} processes.", key.spec().pretty_name));
+    let mut removed = remove_external_install(key, ext_dir, paths)?;
+    logs.append(&mut removed);
+    let mut st = load_state(paths);
+    if st.pending_cleanup.remove(key.as_str()).is_some() {
+        let _ = save_state(paths, &st);
+    }
+    let cfg = load_config(paths);
+    launch_variant(key, paths, &cfg)?;
+    logs.push(format!("Launched updated {}.", key.spec().pretty_name));
+    Ok(logs)
+}
+
 pub fn collect_variant_statuses(
     paths: &Paths,
     fetch_upstream: bool,
     arch_override: Option<&str>,
 ) -> Vec<VariantStatus> {
+    let _ = process_pending_cleanups(paths);
     let os = TargetOs::current();
     VariantKey::ALL
         .into_iter()
@@ -282,11 +339,23 @@ where
             logs.push("Update cancelled.".to_string());
             return Ok(());
         }
-        logs.push(format!(
-            "Warning: {} is running (PIDs: {}); continuing.",
-            spec.pretty_name,
-            pid_list.join(", ")
-        ));
+        if opts.terminate_running {
+            let mut roots = vec![paths.variant_root(key)];
+            roots.extend(paths.legacy_user_dirs(key));
+            roots.extend(extra_discovered_dirs(key, paths));
+            terminate_pids_and_wait(&roots, paths)?;
+            logs.push(format!(
+                "Closed running {} processes (PIDs: {}).",
+                spec.pretty_name,
+                pid_list.join(", ")
+            ));
+        } else {
+            logs.push(format!(
+                "Warning: {} is running (PIDs: {}); continuing.",
+                spec.pretty_name,
+                pid_list.join(", ")
+            ));
+        }
     }
 
     check_disk_space(&paths.variant_root(key))?;
@@ -365,6 +434,18 @@ where
     for dir in outcome.removed_legacy_dirs {
         logs.push(format!("Removed legacy user directory {}.", dir.display()));
     }
+    for ext_log in outcome.removed_external_logs {
+        logs.push(ext_log);
+    }
+    if let Some(ext_dir) = outcome.deferred_external_cleanup {
+        let mut st = load_state(paths);
+        st.pending_cleanup.insert(key.as_str().to_string(), ext_dir.clone());
+        let _ = save_state(paths, &st);
+        logs.push(format!(
+            "Old copy {} is still running; queued for automatic removal when closed.",
+            ext_dir.display()
+        ));
+    }
     if outcome.repositioned_legacy_desktop {
         logs.push(format!(
             "Preserved legacy v1.x launcher as {}-legacy.desktop.",
@@ -377,6 +458,13 @@ where
             paths.bin_dir.display(),
             spec.binary_name
         ));
+    }
+
+    if opts.relaunch_after {
+        match launch_variant(key, paths, &config) {
+            Ok(()) => logs.push(format!("Relaunched {}.", spec.pretty_name)),
+            Err(err) => logs.push(format!("Warning: relaunch failed: {err}")),
+        }
     }
 
     let legacy = platform::detect_legacy_issues(&[key], paths);
@@ -630,6 +718,7 @@ fn validate_executable_header(path: &Path) -> Result<()> {
 }
 
 pub fn background_check(paths: &Paths, arch_override: Option<&str>, logs: &mut Vec<String>) -> Result<()> {
+    logs.extend(process_pending_cleanups(paths));
     let mut installed: Vec<(VariantKey, String)> = Vec::new();
     for key in VariantKey::ALL {
         if let Some((ver, _)) = get_installed_version(key, paths) {
@@ -805,5 +894,29 @@ mod tests {
         };
         save_config(&paths, &cfg).unwrap();
         assert_eq!(load_config(&paths), cfg);
+    }
+
+    #[test]
+    fn processes_pending_external_cleanup() {
+        let dir = tempdir().unwrap();
+        let mut env_map = BTreeMap::new();
+        env_map.insert("HOME".into(), dir.path().to_string_lossy().into());
+        env_map.insert("XDG_CONFIG_HOME".into(), dir.path().join("cfg").to_string_lossy().into());
+        env_map.insert("XDG_DATA_HOME".into(), dir.path().join("data").to_string_lossy().into());
+        env_map.insert("XDG_STATE_HOME".into(), dir.path().join("state").to_string_lossy().into());
+        let paths = Paths::from_env_map(&env_map);
+
+        let old_ext = dir.path().join("OldIDE");
+        fs::create_dir_all(&old_ext).unwrap();
+        fs::write(old_ext.join("dummy"), b"x").unwrap();
+
+        let mut st = NotifyState::default();
+        st.pending_cleanup.insert("ide".into(), old_ext.clone());
+        save_state(&paths, &st).unwrap();
+
+        let logs = process_pending_cleanups(&paths);
+        assert!(!old_ext.exists());
+        assert!(logs.iter().any(|l| l.contains("Removed old external install")));
+        assert!(load_state(&paths).pending_cleanup.is_empty());
     }
 }

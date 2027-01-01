@@ -205,6 +205,48 @@ pub fn find_running_pids(key: VariantKey, paths: &Paths) -> Vec<u32> {
     find_running_pids_in_roots(&candidates, paths)
 }
 
+pub fn is_user_owned_dir(dir: &Path, paths: &Paths) -> bool {
+    dir.starts_with(&paths.home)
+}
+
+pub fn terminate_pids_and_wait(roots: &[PathBuf], paths: &Paths) -> Result<()> {
+    let initial = find_running_pids_in_roots(roots, paths);
+    if initial.is_empty() {
+        return Ok(());
+    }
+    for &pid in &initial {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    for _ in 0..34 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if find_running_pids_in_roots(roots, paths).is_empty() {
+            return Ok(());
+        }
+    }
+    let remaining = find_running_pids_in_roots(roots, paths);
+    for &pid in &remaining {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if find_running_pids_in_roots(roots, paths).is_empty() {
+            return Ok(());
+        }
+    }
+    let stuck = find_running_pids_in_roots(roots, paths);
+    if !stuck.is_empty() {
+        return Err(UpdaterError::new(format!(
+            "Failed to stop running processes (PIDs: {})",
+            stuck.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
+}
+
 pub fn remove_stale_external_desktops(key: VariantKey, ext_dir: &Path, paths: &Paths) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let Ok(entries) = fs::read_dir(paths.applications_dir()) else {
@@ -553,6 +595,8 @@ pub struct InstallBundleOutcome {
     pub repositioned_legacy_desktop: bool,
     pub migrated_bin_links: Vec<PathBuf>,
     pub removed_legacy_dirs: Vec<PathBuf>,
+    pub removed_external_logs: Vec<String>,
+    pub deferred_external_cleanup: Option<PathBuf>,
     pub not_in_path: bool,
 }
 
@@ -636,9 +680,22 @@ pub fn install_bundle_from_file(
     for stale in find_legacy_user_desktops_to_remove(key, paths) {
         let _ = fs::remove_file(stale);
     }
+    let mut removed_external_logs = Vec::new();
+    let mut deferred_external_cleanup = None;
     for ext_dir in extra_discovered_dirs(key, paths) {
-        if !ext_dir.starts_with(paths.variant_root(key)) {
-            let _ = remove_stale_external_desktops(key, &ext_dir, paths);
+        if ext_dir.starts_with(paths.variant_root(key)) {
+            continue;
+        }
+        let _ = remove_stale_external_desktops(key, &ext_dir, paths);
+        if is_user_owned_dir(&ext_dir, paths) {
+            if find_running_pids_in_roots(&[ext_dir.clone()], paths).is_empty() {
+                match remove_external_install(key, &ext_dir, paths) {
+                    Ok(mut logs) => removed_external_logs.append(&mut logs),
+                    Err(e) => removed_external_logs.push(format!("Note: {e}")),
+                }
+            } else {
+                deferred_external_cleanup = Some(ext_dir);
+            }
         }
     }
     let _ = install_self_desktop_entry(paths);
@@ -667,6 +724,8 @@ pub fn install_bundle_from_file(
         repositioned_legacy_desktop: repositioned,
         migrated_bin_links,
         removed_legacy_dirs,
+        removed_external_logs,
+        deferred_external_cleanup,
         not_in_path,
     }))
 }
